@@ -11800,3 +11800,151 @@ html.mob #touch #tReload{right:calc(172px + env(safe-area-inset-right,0px))!impo
 {const st=document.createElement('style');st.textContent=`html.mob #legend{display:none!important}html.mob.lgOn #legend{display:grid!important}#lgBtn{position:fixed;z-index:31;top:calc(14px + env(safe-area-inset-top,0px));right:calc(110px + env(safe-area-inset-right,0px));font:800 13px "Noto Sans HK",sans-serif;background:rgba(46,30,18,.9);color:#fff7e6;border:1.5px solid rgba(255,201,60,.5);border-radius:10px;padding:6px 12px}html:not(.mob) #lgBtn{display:none}`;document.head.appendChild(st);
   const b=document.createElement('button');b.id='lgBtn';b.textContent='圖例';b.hidden=true;document.body.appendChild(b);b.onclick=()=>document.documentElement.classList.toggle('lgOn');
   const _tm=toggleMap;toggleMap=function(){const r=_tm.apply(this,arguments);b.hidden=!mapOpen;if(!mapOpen)document.documentElement.classList.remove('lgOn');return r;};}
+
+/* =====================================================================
+   v28.0 test — Rapier 車輛碰撞（測試版，網址加 ?phys=rapier 先開）
+   Plan A: Rapier 2D only resolves contacts; the driving feel stays the game's own model.
+   - Only while you are in a car (not a bike), and only around you: building walls within ~90 m on your level,
+     cars within ~50 m. Other traffic keeps its own route code. Phone district mode is untouched.
+   - Your car is a real box with mass: corner hits spin it, it slides along walls, heavy vehicles push harder.
+   - Parked / loose cars are real boxes too and get shoved and spun; traffic is solid and turns loose after a big hit.
+   - Light rail cars are solid moving boxes.
+   - Multiplayer: each machine only simulates its own car; hitting a friend's car sends them the bump,
+     hitting a host-run car sends the push to the host.
+   - If the engine can't load, the old collisions keep working.
+   ===================================================================== */
+const PHYS={scanAt:0,touch:new Set(),touchN:new Set(),thin:[],rails:[],want:false,on:false,loading:false,failed:false,R:null,world:null,car:null,carV:null,stat:new Map(),dyn:new Map(),lrt:new Map(),colToB:new Map(),colToV:new Map(),
+  lastScan:null,scanT:0,vehT:0,ms:0,msN:0,steps:0,hitCd:0,err:null,sendT:0};
+try{const q=new URLSearchParams(location.search);if(q.get('phys')==='rapier')localStorage.setItem('ylreal-phys','rapier');if(q.get('phys')==='old')localStorage.removeItem('ylreal-phys');PHYS.want=localStorage.getItem('ylreal-phys')==='rapier';}catch(e){}
+const PHYS_MASS={car:1,taxi:1.05,sports:.95,mpv:1.3,police:1.1,minibus:2.2,bus:7,bike:.2};
+// test scope: one car (the red taxi) on one street (青山公路元朗段, with the light rail down the middle)
+const PHYS_ZONE={x0:-470,x1:20,z0:-45,z1:50,start:{x:-430,z:2,h:Math.PI/2}};
+PHYS.ab='new';
+function physZone(v){return v.x>PHYS_ZONE.x0&&v.x<PHYS_ZONE.x1&&v.z>PHYS_ZONE.z0&&v.z<PHYS_ZONE.z1;}
+function physOk(v){return !!(v&&v.type==='taxi'&&!v.digger&&PHYS.ab==='new'&&physZone(v));}
+function physLoad(){if(PHYS.loading||PHYS.on||PHYS.failed)return;PHYS.loading=true;const src=new URL('js/vendor/rapier2d.mjs',location.href).href;
+  import(src).then(async m=>{const R=m.default||m;await R.init();PHYS.R=R;const w=new R.World({x:0,y:0});w.integrationParameters.numSolverIterations=4;PHYS.world=w;PHYS.on=true;PHYS.loading=false;console.log('[phys] rapier',R.version&&R.version());})
+    .catch(e=>{PHYS.failed=true;PHYS.loading=false;PHYS.err='load '+e;console.warn('[phys] load failed',e);});}
+// game heading h (forward = sin h, cos h) <-> Rapier angle (local x-axis = cos t, sin t)
+const p2r=h=>Math.PI/2-h,r2p=t=>Math.PI/2-t;
+/* ---------------------------------------------------------------- static walls around you */
+function physLevelOk(o,y){const base=o.base!=null?o.base:(o.y0||0);const top=o.top!=null?o.top:o.h;return base<y+1.6&&top>y+.3;}
+function physSig(o){return (o.top!=null?o.top:o.h)+'|'+(o.base||0)+'|'+o.pts.length;}
+function physScan(force){const v=PHYS.carV;if(!v)return;const y=v.y||0;const ls=PHYS.lastScan;if(!force&&ls&&Math.hypot(v.x-ls.x,v.z-ls.z)<25&&Math.abs(y-ls.y)<1&&BL.length===ls.n&&performance.now()-PHYS.scanAt<700)return;
+  PHYS.scanAt=performance.now();PHYS.lastScan={x:v.x,z:v.z,y,n:BL.length};const R=PHYS.R,w=PHYS.world;const keep=new Set();
+  const fx=Math.sin(v.h),fz=Math.cos(v.h);const corners=[[1,1],[1,-1],[-1,1],[-1,-1]].map(([a,c])=>[v.x+fx*a*v.L/2-fz*c*v.W/2,v.z+fz*a*v.L/2+fx*c*v.W/2]);
+  for(const o of queryB(v.x,v.z,65)){if(!o.pts||o.pts.length<3||o.soft)continue;if(!physLevelOk(o,y))continue;
+    // never wall the car in: a shape that already overlaps it (a barrier dropped on top of it) is left to the old push-out
+    if(inPoly(v.x,v.z,o.pts)||corners.some(c=>inPoly(c[0],c[1],o.pts)))continue;keep.add(o);const sig=physSig(o);const cur=PHYS.stat.get(o);if(cur&&cur.sig===sig)continue;if(cur&&cur.c){w.removeCollider(cur.c,false);PHYS.colToB.delete(cur.c.handle);}
+    // railings and fences come as chains of thin boxes: give each one a centre line, stretched a little so the chain
+    // reads as one smooth rail (a box end would catch the car's corner and stop it dead)
+    let desc=null;if(o.pts.length===4||o.pts.length===5){const q=o.pts;const e0=Math.hypot(q[1][0]-q[0][0],q[1][1]-q[0][1]),e1=Math.hypot(q[2][0]-q[1][0],q[2][1]-q[1][1]);const sh=Math.min(e0,e1),lg=Math.max(e0,e1);
+      if(sh<.7&&lg>1){const [a,b2,c2,d2]=e0<e1?[q[0],q[1],q[2],q[3]]:[q[1],q[2],q[3],q[0]];const m1=[(a[0]+b2[0])/2,(a[1]+b2[1])/2],m2=[(c2[0]+d2[0])/2,(c2[1]+d2[1])/2];const dx=m2[0]-m1[0],dz=m2[1]-m1[1],L=Math.hypot(dx,dz)||1;const ex=dx/L*.3,ez=dz/L*.3;
+        PHYS.thin.push({o,sig,a:[m1[0]-ex,m1[1]-ez],b:[m2[0]+ex,m2[1]+ez]});continue;}}
+    if(!desc){const arr=new Float32Array((o.pts.length+1)*2);o.pts.forEach((p,i)=>{arr[i*2]=p[0];arr[i*2+1]=p[1];});arr[o.pts.length*2]=o.pts[0][0];arr[o.pts.length*2+1]=o.pts[0][1];desc=R.ColliderDesc.polyline(arr);}
+    const c=w.createCollider(desc.setFriction(.05).setRestitution(.1));PHYS.stat.set(o,{c,sig});PHYS.colToB.set(c.handle,o);}
+  for(const [o,s] of PHYS.stat)if(!keep.has(o)){if(s.thin)PHYS.railDirty=true;if(s.c){w.removeCollider(s.c,false);PHYS.colToB.delete(s.c.handle);}PHYS.stat.delete(o);}
+  if(PHYS.thin.length||PHYS.railDirty){PHYS.railDirty=false;physRails(keep);}}
+// thin pieces in a row become one long rail
+function physRails(keep){const R=PHYS.R,w=PHYS.world;for(const c of PHYS.rails){w.removeCollider(c,false);PHYS.colToB.delete(c.handle);}PHYS.rails=[];
+  const segs=PHYS.thin.splice(0);for(const sg of segs)PHYS.stat.set(sg.o,{c:null,sig:sg.sig,thin:sg});
+  const all=[];for(const [o,s] of PHYS.stat)if(s.thin&&keep.has(o))all.push({a:s.thin.a.slice(),b:s.thin.b.slice(),o});
+  const used=new Set();for(let i=0;i<all.length;i++){if(used.has(i))continue;used.add(i);let A=all[i].a,B=all[i].b;let grew=true;
+    while(grew){grew=false;const dx=B[0]-A[0],dz=B[1]-A[1],L=Math.hypot(dx,dz)||1,ux=dx/L,uz=dz/L;
+      for(let k=0;k<all.length;k++){if(used.has(k))continue;const S=all[k];const sdx=S.b[0]-S.a[0],sdz=S.b[1]-S.a[1],sl=Math.hypot(sdx,sdz)||1;if(Math.abs(ux*sdz/sl-uz*sdx/sl)>.17)continue;
+        // off the line?
+        const off=(S.a[0]-A[0])*-uz+(S.a[1]-A[1])*ux;if(Math.abs(off)>.4)continue;const ta=(S.a[0]-A[0])*ux+(S.a[1]-A[1])*uz,tb=(S.b[0]-A[0])*ux+(S.b[1]-A[1])*uz;const lo=Math.min(ta,tb),hi=Math.max(ta,tb);
+        if(hi<-1.2||lo>L+1.2)continue;const nlo=Math.min(0,lo),nhi=Math.max(L,hi);A=[A[0]+ux*nlo,A[1]+uz*nlo];B=[A[0]+ux*(nhi-nlo),A[1]+uz*(nhi-nlo)];used.add(k);grew=true;}}
+    const c=w.createCollider(R.ColliderDesc.segment({x:A[0],y:A[1]},{x:B[0],y:B[1]}).setFriction(.05).setRestitution(.1));PHYS.rails.push(c);PHYS.colToB.set(c.handle,all[i].o);}}
+/* ---------------------------------------------------------------- bodies */
+function physMakeCar(v,kind){const R=PHYS.R,w=PHYS.world;const desc=kind==='dyn'?R.RigidBodyDesc.dynamic():R.RigidBodyDesc.kinematicVelocityBased();const mine=v===PHYS.carV;desc.setTranslation(v.x,v.z).setRotation(p2r(v.h)).setLinearDamping(kind==='dyn'&&!mine?1.6:0).setAngularDamping(kind==='dyn'&&!mine?2.2:0).setCcdEnabled(kind==='dyn');
+  const b=w.createRigidBody(desc);const hl=Math.max(.8,v.L/2*.96),hw=Math.max(.4,v.W/2*.95);const m=(PHYS_MASS[v.type]||1)*1300;const dens=m/(4*hl*hw);
+  const c=w.createCollider(R.ColliderDesc.cuboid(hl,hw).setDensity(dens).setFriction(.35).setRestitution(.12).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS),b);PHYS.colToV.set(c.handle,v);return {b,c,kind,v};}
+function physDrop(e){if(!e)return;PHYS.colToV.delete(e.c.handle);PHYS.world.removeRigidBody(e.b);}
+function physEnsurePlayer(v){if(PHYS.carV===v&&PHYS.car)return;physReset();PHYS.carV=v;PHYS.car=physMakeCar(v,'dyn');PHYS.car.b.setLinvel({x:v.vx||0,y:v.vz||0},true);physScan(true);}
+function physReset(){if(!PHYS.world)return;if(PHYS.car)physDrop(PHYS.car);PHYS.car=null;for(const e of PHYS.dyn.values()){physDrop(e);physRelease(e.v);}PHYS.dyn.clear();for(const e of PHYS.lrt.values())physDrop(e);PHYS.lrt.clear();
+  for(const s of PHYS.stat.values()){if(s.c)PHYS.world.removeCollider(s.c,false);}for(const c of PHYS.rails)PHYS.world.removeCollider(c,false);PHYS.rails=[];PHYS.stat.clear();PHYS.colToB.clear();PHYS.lastScan=null;PHYS.carV=null;}
+// a loose car simulated here hands its velocity back to the game when it leaves the bubble
+function physRelease(v){if(v&&v._pvx!=null){v.vx=v._pvx;v.vz=v._pvz;v._pvx=v._pvz=null;}}
+function physVehicles(){const me=PHYS.carV;const near=new Set();for(const o of vehicles){if(o===me||!o.g||o.g.visible===false)continue;const d=Math.hypot(o.x-me.x,o.z-me.z);if(d>55||Math.abs((o.y||0)-(me.y||0))>2.5)continue;near.add(o);
+    const kind=(o.ai||o.mpNet||o.netNpc||o.netPool)?'kin':'dyn';let e=PHYS.dyn.get(o);if(e&&e.kind!==kind){physDrop(e);physRelease(o);e=null;}if(!e){e=physMakeCar(o,kind);PHYS.dyn.set(o,e);}}
+  for(const [o,e] of PHYS.dyn)if(!near.has(o)||!vehicles.includes(o)){physDrop(e);physRelease(o);PHYS.dyn.delete(o);}
+  const nl=new Set();try{for(const t of lrts){if(Math.hypot(t.x-me.x,t.z-me.z)>80)continue;nl.add(t);if(!PHYS.lrt.has(t)){const R=PHYS.R;const b=PHYS.world.createRigidBody(R.RigidBodyDesc.kinematicVelocityBased().setTranslation(t.x,t.z).setRotation(p2r(t.h)));
+      const c=PHYS.world.createCollider(R.ColliderDesc.cuboid(14.5,1.35).setFriction(.3).setRestitution(.1),b);PHYS.lrt.set(t,{b,c,px:t.x,pz:t.z});}}}catch(e){}
+  for(const [t,e] of PHYS.lrt)if(!nl.has(t)){PHYS.world.removeRigidBody(e.b);PHYS.lrt.delete(t);}}
+/* ---------------------------------------------------------------- one physics step for the player's car (replaces the old driveStep for cars) */
+function physDrive(v,dt){const R=PHYS.R,w=PHYS.world;const t0=performance.now();physEnsurePlayer(v);const E=PHYS.car,b=E.b;
+  // the game owns where the car is (teleports, story moves, push-out): start every step from there
+  {const tp=b.translation();if(Math.abs(tp.x-v.x)>.01||Math.abs(tp.y-v.z)>.01){b.setTranslation({x:v.x,y:v.z},true);if(Math.hypot(tp.x-v.x,tp.y-v.z)>3){b.setLinvel({x:v.vx||0,y:v.vz||0},true);}}if(Math.abs(r2p(b.rotation())-v.h)>.01)b.setRotation(p2r(v.h),true);}
+  // put everything else where the game has it
+  for(const [o,e] of PHYS.dyn){if(e.kind==='kin'){const vx=o.ai?Math.sin(o.h)*o.speed:(o.vx||0),vz=o.ai?Math.cos(o.h)*o.speed:(o.vz||0);e.b.setTranslation({x:o.x,y:o.z},false);e.b.setRotation(p2r(o.h),false);e.b.setLinvel({x:vx,y:vz},true);e.pre={x:vx,z:vz};}
+    else{const vx=o._pvx!=null?o._pvx:(o.vx||0),vz=o._pvz!=null?o._pvz:(o.vz||0);e.b.setTranslation({x:o.x,y:o.z},false);e.b.setRotation(p2r(o.h),false);e.b.setLinvel({x:vx,y:vz},true);e.b.setAngvel(-(o.av||0),true);e.pre={x:vx,z:vz};}}
+  for(const [t,e] of PHYS.lrt){const vx=(t.x-e.px)/Math.max(dt,1e-3),vz=(t.z-e.pz)/Math.max(dt,1e-3);e.b.setTranslation({x:t.x,y:t.z},false);e.b.setRotation(p2r(t.h),false);e.b.setLinvel(Math.hypot(vx,vz)<40?{x:vx,y:vz}:{x:0,y:0},true);e.px=t.x;e.pz=t.z;}
+  // the game's own handling, applied to the body's velocity
+  const pos=b.translation();if(Math.hypot(pos.x-v.x,pos.y-v.z)>.05||Math.abs(Math.atan2(Math.sin(p2r(v.h)-b.rotation()),Math.cos(p2r(v.h)-b.rotation())))>1e-3){b.setTranslation({x:v.x,y:v.z},false);b.setRotation(p2r(v.h),false);}
+  const lv=b.linvel();let av=-b.angvel();const h=v.h,fx=Math.sin(h),fz=Math.cos(h),rx=-fz,rz=fx;let fwd=lv.x*fx+lv.y*fz,lat=lv.x*rx+lv.y*rz;const dead=v.wreck;const thr=dead?0:inp.y,str=dead?0:-inp.x;
+  const MAX=(v.type==='sports'?50:v.type==='taxi'?36:v.type==='bus'?22:v.type==='minibus'?28:30)*(v.dmg>70?.7:1),ACC=v.type==='sports'?17:v.type==='bus'?6:11;
+  if(thr>0)fwd+=ACC*thr*dt*(1-Math.max(0,fwd)/MAX);else if(thr<0){if(fwd>.6)fwd-=22*dt*-thr;else fwd=Math.max(-9,fwd-7*dt*-thr);}else fwd-=Math.sign(fwd)*Math.min(Math.abs(fwd),2.2*dt);
+  fwd-=fwd*Math.abs(fwd)*.0009*dt;if(inp.hb)fwd-=Math.sign(fwd)*Math.min(Math.abs(fwd),9*dt);
+  const sMax=.62/(1+Math.abs(fwd)*.045);v.steer=lerp(v.steer,str*sMax,1-Math.exp(-9*dt));const yawT=fwd/2.7*Math.tan(v.steer)*(inp.hb?1.35:1);
+  // scraping a wall: tyres let go sideways and the nose follows the wall, so you slide along it instead of sticking
+  const sc=PHYS.scrape;let yawX=0,grip=dead?1.2:inp.hb?1.6:10;if(sc&&sc.ttl>0){sc.ttl-=dt;grip=Math.min(grip,2.5);yawX=clamp(sc.e*5,-2.6,2.6);}
+  lat*=Math.exp(-grip*dt);av=(yawT+yawX)+(av-(yawT+yawX))*Math.exp(-(dead?1.5:inp.hb?2.5:14)*dt);
+  b.setLinvel({x:fx*fwd+rx*lat,y:fz*fwd+rz*lat},true);b.setAngvel(-av,true);const pre={x:fx*fwd+rx*lat,z:fz*fwd+rz*lat};
+  w.timestep=dt;const ts=performance.now();w.step();PHYS.stepMs=(PHYS.stepMs||0)*.95+(performance.now()-ts)*.05;PHYS.steps++;
+  // read back
+  const p=b.translation();const pvx=v.vx,pvz=v.vz;v.x=p.x;v.z=p.y;v.h=r2p(b.rotation());const nv=b.linvel();v.vx=nv.x;v.vz=nv.y;v.av=-b.angvel();const nfx=Math.sin(v.h),nfz=Math.cos(v.h);v.speed=v.vx*nfx+v.vz*nfz;
+  for(const [o,e] of PHYS.dyn){if(e.kind!=='dyn')continue;const q=e.b.translation(),ov=e.b.linvel();o.x=q.x;o.z=q.y;o.h=r2p(e.b.rotation());o._pvx=ov.x;o._pvz=ov.y;o.av=-e.b.angvel();o.vx=0;o.vz=0;o.speed=ov.x*Math.sin(o.h)+ov.y*Math.cos(o.h);}
+  physContacts(v,E,pre);
+  if(v.hitCd>0)v.hitCd-=dt;
+  // the old ground / tilt / wheel code, unchanged
+  const yaw=v.av||0;const al=((v.vx-pvx)*fx+(v.vz-pvz)*fz)/dt;v.roll=lerp(v.roll,clamp(-yaw*v.speed*.006,-.09,.09),1-Math.exp(-6*dt));v.pitch=lerp(v.pitch,clamp(-al*.006,-.06,.06),1-Math.exp(-5*dt));
+  v.spin+=v.speed/v.wr*dt;{const fx2=nfx*v.L*.3,fz2=nfz*v.L*.3;const y0=v.y||0;const gF=groundAt(v.x+fx2,v.z+fz2,y0-.13),gB=groundAt(v.x-fx2,v.z-fz2,y0-.13),gC=groundAt(v.x,v.z,y0-.13);const gy=Math.max(gC,(gF+gB)/2);v.y=gy>y0?lerp(y0,gy,1-Math.exp(-25*dt)):Math.max(gy,y0-9*dt);v.pitch=clamp(v.pitch,-.2,.2);}
+  v.brakeOn=thr<0&&v.speed>.5||inp.hb;
+  // anything the walls missed (pieces of broken buildings, odd shapes) still pushes you out like before
+  for(const off of [v.L*.3,-v.L*.3]){const c={x:v.x+nfx*off,z:v.z+nfz*off};const ox=c.x,oz=c.z;const hh=pushOut(c,v.W*.4,v.y||0,.32);if(hh){v.x+=c.x-ox;v.z+=c.z-oz;}}
+  const dtm=performance.now()-t0;PHYS.ms=PHYS.ms*.95+dtm*.05;PHYS.msN++;}
+/* ---------------------------------------------------------------- what the contacts do: damage, sound, loose traffic, broken walls, network bumps */
+function physContacts(v,E,pre){const w=PHYS.world;const cd=(v.hitCd||0)>0;{const t=PHYS.touch;PHYS.touch=PHYS.touchN;PHYS.touchN=t;t.clear();}
+  w.contactPairsWith(E.c,other=>{let n=null,pt=null;w.contactPair(E.c,other,(man,flipped)=>{if(man.numContacts()<1)return;const nn=man.normal();n={x:flipped?-nn.x:nn.x,z:flipped?-nn.y:nn.y};});if(!n)return;
+    // n points from my car into the other thing
+    const ov=PHYS.colToV.get(other.handle),ob=PHYS.colToB.get(other.handle);let ovx=0,ovz=0;if(ov){const e=PHYS.dyn.get(ov);if(e&&e.pre){ovx=e.pre.x;ovz=e.pre.z;}}
+    if(ob&&Math.abs(v.speed)>1){let tx=-n.z,tz=n.x;const hx=Math.sin(v.h),hz=Math.cos(v.h);if(tx*hx+tz*hz<0){tx=-tx;tz=-tz;}if(v.speed<0){tx=-tx;tz=-tz;}const e=Math.atan2(hx*tz-hz*tx,hx*tx+hz*tz);PHYS.scrape={e:-e,ttl:.18};}
+    // how hard it really was: the speed into the other thing that the contact took away this step
+    const fresh=!PHYS.touch.has(other.handle);PHYS.touchN.add(other.handle);
+    const vn=((pre.x-ovx)*n.x+(pre.z-ovz)*n.z)-((v.vx-ovx)*n.x+(v.vz-ovz)*n.z);if(vn<4.5||cd)return;
+    // already sliding along it: only a real new knock counts, so a long scrape doesn't wreck the car
+    if(!fresh&&vn<8)return;v.hitCd=.3;const imp=vn;const cx=v.x+n.x*v.W*.5,cz=v.z+n.z*v.W*.5;
+    sfx('crash',Math.min(1,imp/18));if(imp>6)shake=Math.min(.5,imp*.03);carDamage(v,(imp-3.5)*2.4,cx,cz);
+    if(ov){carDamage(ov,(imp-3.5)*2.8,cx,cz);if(ov.ai&&imp>9&&!ov.netNpc&&!ov.netPool){ov.ai=false;ov.speed=0;ov.vx=ovx+n.x*imp*.5;ov.vz=ovz+n.z*imp*.5;}else if(ov.ai)ov.speed*=.3;
+      if(ov.mpNet&&typeof MP!=='undefined'&&MP.on){const rc=MP.cars.get(ov.mpNet);if(rc&&rc.owner!=null)mpSend({t:'cbump',to:rc.owner,from:MP.pid,ix:nr2(n.x*imp*.6),iz:nr2(n.z*imp*.6),sp:nr2(imp)});}
+      if(ov.netNpc&&typeof netwAct==='function')netwAct(ov,'push',{ix:nr2(n.x*imp*.55),iz:nr2(n.z*imp*.55),sp:nr2(imp)});}
+    else if(ob){// a building: same rule as the old wall hit, so walls still break
+      try{const mk=v.L>7?2.6:v.L>5.2?1.6:1;const amt=(imp-4)*14*mk;const P3=new V3(cx,(v.y||0)+.9,cz);const dir=new V3(n.x,0,n.z);if(typeof dbHitAt==='function'&&!(v.dbCd>GT)){v.dbCd=GT+.35;dbHitAt(P3,dir,amt,imp*.4,'car');if(typeof dbFlush==='function')dbFlush();}}catch(e){}}});}
+/* ---------------------------------------------------------------- multiplayer: bumps from others */
+{const _rv=mpRecv;mpRecv=function(d,from){if(d&&d.t==='cbump'){if(d.to===MP.pid){const c=PLAYER.car;if(c){if(PHYS.on&&PHYS.car&&PHYS.carV===c){const m=PHYS.car.b.mass();PHYS.car.b.applyImpulse({x:d.ix*m,y:d.iz*m},true);}else{c.vx=(c.vx||0)+d.ix;c.vz=(c.vz||0)+d.iz;}sfx('crash',Math.min(1,(d.sp||5)/18));shake=Math.max(shake,.25);}}
+    else if(MP.host){const L=MP.links.get(d.to);if(L)L.send(d);}return;}return _rv.apply(this,arguments);};}
+if(typeof netwApply==='function'){const _na=netwApply;netwApply=function(d){if(d&&d.k==='push'&&d.v){const o=NETW.byId.get(d.id);if(o){if(o.ai&&(d.sp||0)>9){o.ai=false;o.speed=0;}if(!o.ai){o.vx=(o.vx||0)+d.ix;o.vz=(o.vz||0)+d.iz;}else o.speed*=.3;}return;}return _na.apply(this,arguments);};}
+/* ---------------------------------------------------------------- hooks */
+{const _ds=driveStep;driveStep=function(v,dt){if(PHYS.want&&!physOk(v)&&PHYS.car)physReset();if(PHYS.want&&physOk(v)){if(!PHYS.on){physLoad();return _ds.apply(this,arguments);}try{physEnsurePlayer(v);if((PHYS.vehT-=dt)<=0){PHYS.vehT=.25;physVehicles();}physScan(false);physDrive(v,dt);return;}catch(e){PHYS.err=String(e);console.warn('[phys]',e);PHYS.want=false;try{physReset();}catch(_){}}}
+  return _ds.apply(this,arguments);};}
+// after the frame: loose cars simulated here get their speed back for everyone else to read; leaving the car drops the bubble
+{const _u=update;update=function(dt){const r=_u(dt);try{if(PHYS.on){if(!PLAYER.car||!physOk(PLAYER.car)){if(PHYS.car)physReset();}
+      else for(const [o,e] of PHYS.dyn)if(e.kind==='dyn'&&o._pvx!=null){o.vx=o._pvx;o.vz=o._pvz;o.av=(o.av||0)*Math.exp(-1.5*dt);}}
+    // spin left over on loose cars outside the bubble
+    for(const o of vehicles){if(o.av&&!o.ai&&o!==PLAYER.car&&!(PHYS.dyn.has(o))){o.h+=o.av*dt;o.av*=Math.exp(-2.5*dt);if(Math.abs(o.av)<.02)o.av=0;}}}catch(e){if(!PHYS.err){PHYS.err=String(e);console.warn('[phys]',e);}}return r;};}
+if(PHYS.want)setTimeout(physLoad,4000);
+
+/* ---------------------------------------------------------------- test chip: go to the test street, switch 新 / 舊 */
+function physChip(){if(!PHYS.want||document.getElementById('physChip'))return;const d=document.createElement('div');d.id='physChip';d.innerHTML='<b>🧪 碰撞測試</b><span class="st">—</span><button data-a="go">去測試街</button><button data-a="ab">新</button>';document.body.appendChild(d);
+  const st=document.createElement('style');st.textContent=`#physChip{position:fixed;left:50%;transform:translateX(-50%);top:calc(8px + env(safe-area-inset-top,0px));z-index:8;display:flex;align-items:center;gap:8px;background:rgba(46,30,18,.9);border:1.5px solid rgba(255,201,60,.5);border-radius:12px;padding:5px 8px 5px 12px;color:#fff7e6;font:800 12px "Noto Sans HK",sans-serif;pointer-events:auto}
+#physChip b{color:#ffc93c}#physChip .st{opacity:.85;min-width:92px}#physChip button{font:900 12px "Noto Sans HK",sans-serif;background:#ffc93c;color:#3b2410;border:0;border-radius:8px;padding:6px 10px}#physChip button[data-a=ab].old{background:#8a8f96;color:#fff}`;document.head.appendChild(st);
+  d.addEventListener('pointerdown',e=>{const b=e.target.closest('button');if(!b)return;e.preventDefault();e.stopPropagation();
+    if(b.dataset.a==='go'){physGoStreet();}else{PHYS.ab=PHYS.ab==='new'?'old':'new';b.textContent=PHYS.ab==='new'?'新':'舊';b.classList.toggle('old',PHYS.ab==='old');if(PHYS.ab==='old'&&PHYS.car)physReset();toast(PHYS.ab==='new'?'用緊新碰撞（Rapier）':'用緊舊碰撞');}});}
+function physGoStreet(){if(!started)return;const S0=PHYS_ZONE.start;if(PLAYER.car&&PLAYER.car.type!=='taxi'){act();}let v=PLAYER.car;
+  if(!v){v=vehicles.find(q=>q.type==='taxi'&&!q.ai&&!q.mpNet&&!q.netNpc&&Math.hypot(q.x-S0.x,q.z-S0.z)<30)||spawnVehicle('taxi','#c8102e',S0.x,S0.z,S0.h,{ai:false});v.x=S0.x;v.z=S0.z;v.h=S0.h;v.vx=v.vz=0;v.y=groundAt(v.x,v.z,2);syncV(v);PLAYER.x=v.x+1.6;PLAYER.z=v.z;setTimeout(()=>{try{act();}catch(e){}},60);}
+  else{v.x=S0.x;v.z=S0.z;v.h=S0.h;v.vx=v.vz=0;v.av=0;v.y=groundAt(v.x,v.z,2);syncV(v);if(PHYS.car)physReset();}
+  cam.yaw=S0.h+Math.PI;toast('青山公路元朗段：揸的士試吓撞牆、撞車、撞輕鐵');}
+function physChipTick(){const d=document.getElementById('physChip');if(!d)return;d.hidden=!started;const st=d.querySelector('.st');const v=PLAYER.car;
+  const t=!PHYS.on?(PHYS.failed?'載入失敗・用舊':'載入緊…'):!v?'未上車':v.type!=='taxi'?'只限的士':!physZone(v)?'測試街外・舊':PHYS.ab==='old'?'舊碰撞':'新碰撞 '+PHYS.ms.toFixed(2)+'ms';if(st.textContent!==t)st.textContent=t;}
+{const _u=update;update=function(dt){const r=_u(dt);try{if(PHYS.want){physChip();physChipTick();}}catch(e){}return r;};}
